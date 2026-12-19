@@ -3,6 +3,8 @@ import type { TFunction } from "i18next";
 import { useState, useCallback, type MouseEvent } from "react";
 import type { ComfyJob, ComfyMetrics, ComfyProgress } from "../../api/types";
 import { cancelComfyJob } from "../../api/client";
+import { startMediaModel, stopMediaModel } from "../../api/mediaClient";
+import { invalidateMediaModels, useMediaModels } from "../../hooks/mediaModelsCache";
 import { Panel } from "../ui/Panel";
 import { Tag } from "../ui/Tag";
 import { ComfyIcon, ExternalLinkIcon } from "../ui/icons";
@@ -237,6 +239,41 @@ export function ComfyPanel({
   const [cancellingId, setCancellingId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [modelsOpen, setModelsOpen] = useState(false);
+  const [studioBusy, setStudioBusy] = useState<"start" | "stop" | null>(null);
+  const [confirmStop, setConfirmStop] = useState(false);
+  const { data: media, refresh: refreshMedia } = useMediaModels(sparkId, true);
+  const comfyModel = media?.available ? (media.models?.find((m) => m.module === "comfy") ?? null) : null;
+
+  const handleStudioStart = useCallback(async () => {
+    if (!comfyModel || studioBusy) return;
+    setActionError(null);
+    setStudioBusy("start");
+    try {
+      await startMediaModel(sparkId, comfyModel.model_id);
+      invalidateMediaModels(sparkId);
+      await refreshMedia(true);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setStudioBusy(null);
+    }
+  }, [comfyModel, studioBusy, sparkId, refreshMedia]);
+
+  const handleStudioStop = useCallback(async () => {
+    if (!comfyModel || studioBusy) return;
+    setActionError(null);
+    setConfirmStop(false);
+    setStudioBusy("stop");
+    try {
+      await stopMediaModel(sparkId, comfyModel.model_id);
+      invalidateMediaModels(sparkId);
+      await refreshMedia(true);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setStudioBusy(null);
+    }
+  }, [comfyModel, studioBusy, sparkId, refreshMedia]);
 
   const handleOpenComfy = useCallback(
     (e: MouseEvent) => {
@@ -275,6 +312,16 @@ export function ComfyPanel({
           <span className="font-tabular text-[11px] text-muted" title={t("comfy.port")}>
             :{comfyPort}
           </span>
+          {available && comfyModel && !confirmStop ? (
+            <button
+              type="button"
+              onClick={() => setConfirmStop(true)}
+              disabled={studioBusy !== null || comfyModel.status === "busy"}
+              className="btn btn--sm"
+            >
+              {studioBusy === "stop" ? t("media.status.stopping") : t("media.stop")}
+            </button>
+          ) : null}
           <a
             href={openUrl}
             target="_blank"
@@ -289,7 +336,27 @@ export function ComfyPanel({
         </div>
       }
     >
-      {!available ? (
+      {!available && comfyModel ? (
+        <div className="sp-comfy-standby">
+          <div className="flex flex-wrap items-center gap-2">
+            <Tag tone="neutral">{t("comfy.standby")}</Tag>
+            <span className="text-[11px] text-muted">{t("comfy.studioManagedHint")}</span>
+          </div>
+          {actionError ? <p className="text-[11px] text-danger">{actionError}</p> : null}
+          <div className="sp-launch__actions">
+            <button
+              type="button"
+              onClick={() => void handleStudioStart()}
+              disabled={studioBusy !== null || comfyModel.status === "starting"}
+              className="btn btn--sm btn--primary"
+            >
+              {studioBusy === "start" || comfyModel.status === "starting"
+                ? t("comfy.starting")
+                : t("comfy.start")}
+            </button>
+          </div>
+        </div>
+      ) : !available ? (
         <div className="space-y-1 text-sm">
           <p className="text-muted">{t("comfy.unreachable")}</p>
           {comfy?.error ? (
@@ -302,6 +369,28 @@ export function ComfyPanel({
         </div>
       ) : (
         <>
+          {confirmStop && comfyModel ? (
+            <div className="sp-models__drawer sp-models__drawer--warn" role="alertdialog" aria-label={t("comfy.stopConfirmTitle")}>
+              <p className="sp-models__hint">
+                {t("comfy.stopConfirmBody", {
+                  models: [comfyModel.display_name, ...comfyModel.shared_with].join(", "),
+                })}
+              </p>
+              <div className="sp-launch__actions">
+                <button
+                  type="button"
+                  onClick={() => void handleStudioStop()}
+                  disabled={studioBusy !== null}
+                  className="btn btn--sm btn--danger"
+                >
+                  {t("media.confirmStopAction")}
+                </button>
+                <button type="button" onClick={() => setConfirmStop(false)} className="btn btn--sm btn--ghost">
+                  {t("media.cancel")}
+                </button>
+              </div>
+            </div>
+          ) : null}
           <div className="flex flex-wrap items-center gap-2 text-xs">
             <Tag tone="good">{t("comfy.online")}</Tag>
             {comfy?.version ? (

@@ -1,7 +1,17 @@
-import { describe, expect, it } from "vitest";
+import { act } from "react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { OverviewPage } from "./OverviewPage";
-import { render } from "../../testing/render";
+import { _resetMediaModelsCache } from "../../hooks/mediaModelsCache";
+import { flush, render } from "../../testing/render";
 import type { SparkSnapshot } from "../../api/types";
+
+const fetchMediaModels = vi.fn();
+const startMediaModel = vi.fn();
+vi.mock("../../api/mediaClient", () => ({
+  fetchMediaModels: (...a: unknown[]) => fetchMediaModels(...a),
+  startMediaModel: (...a: unknown[]) => startMediaModel(...a),
+  stopMediaModel: vi.fn(),
+}));
 
 /** The RTX PRO 6000 host as the live instance reported it. */
 function host(overrides: { cpuTemp?: number; kind?: "spark" | "host" } = {}): SparkSnapshot {
@@ -108,5 +118,90 @@ describe("Overview panels can be hidden", () => {
     );
     expect(container.querySelector('[aria-label="Recent activity"]')).toBeNull();
     expect(container.querySelector(".ov-side")).toBeNull();
+  });
+});
+
+describe("Overview Studio media module strip", () => {
+  beforeEach(() => {
+    _resetMediaModelsCache();
+    fetchMediaModels.mockReset();
+    startMediaModel.mockReset();
+  });
+  afterEach(() => {
+    _resetMediaModelsCache();
+  });
+
+  it("switches between LLMs and Media tabs on an idle Spark card and triggers startMediaModel", async () => {
+    fetchMediaModels.mockResolvedValue({
+      available: true,
+      studio_ok: true,
+      models: [
+        { model_id: "flux3k-fast", kind: "image", display_name: "FLUX3-K Fast", module: "comfy", shared_with: ["fasth3"], load_policy: "shared_module", idle_unload_s: null, enabled: true, mcp_core: true, available: true, status: "stopped", loaded: false, held_mb: 0, idle: false, busy_reason: null, observed_at: 1000 },
+        { model_id: "drama-3", kind: "voice", display_name: "Fish Audio Drama 3", module: "voice", shared_with: [], load_policy: "lazy_on_demand", idle_unload_s: 300, enabled: true, mcp_core: true, available: true, status: "stopped", loaded: false, held_mb: 0, idle: false, busy_reason: null, observed_at: 1000 },
+        { model_id: "yue2-3b", kind: "music", display_name: "YuE2 3B", module: "music", shared_with: [], load_policy: "lazy_on_demand", idle_unload_s: 300, enabled: true, mcp_core: false, available: true, status: "stopped", loaded: false, held_mb: 0, idle: false, busy_reason: null, observed_at: 1000 },
+      ],
+      deployments: [],
+      recoveries: [],
+      caller_bindings: [],
+    });
+    startMediaModel.mockResolvedValue({ ok: true });
+    const base = host({ kind: "spark" });
+    const spark = {
+      ...base,
+      id: "spark-e4ee",
+      platform: "linux",
+      comfyMonitoring: true,
+      metrics: { ...base.metrics, llm: [], comfy: { available: false, port: 8190 } },
+    } as unknown as SparkSnapshot;
+    const { container } = render(<OverviewPage sparks={[spark]} onSelectSpark={vi.fn()} />);
+    await flush();
+    await flush();
+
+    expect(container.textContent).toContain("Comfy · standby");
+    expect(container.querySelector(".ov-launch-tabs")).not.toBeNull();
+    expect(container.querySelector(".ov-launch--media")).toBeNull();
+
+    const mediaTab = [...container.querySelectorAll('[role="tab"]')].find((b) =>
+      b.textContent?.includes("Media")
+    ) as HTMLButtonElement;
+    act(() => mediaTab.click());
+
+    expect(container.textContent).toContain("ComfyUI · Image / Video / SFX");
+    const strip = container.querySelector(".ov-launch--media")!;
+    const startBtn = [...strip.querySelectorAll("button")].find((b) => b.textContent === "Start")!;
+    await act(async () => startBtn.click());
+    await flush();
+    expect(startMediaModel).toHaveBeenCalledWith("spark-e4ee", "flux3k-fast");
+  });
+
+  it("renders a collapsed media toggle bar when an LLM is actively serving", async () => {
+    fetchMediaModels.mockResolvedValue({
+      available: true,
+      studio_ok: true,
+      models: [
+        { model_id: "flux3k-fast", kind: "image", display_name: "FLUX3-K Fast", module: "comfy", shared_with: [], load_policy: "shared_module", idle_unload_s: null, enabled: true, mcp_core: true, available: true, status: "ready", loaded: true, held_mb: 1000, idle: true, busy_reason: null, observed_at: 1000 },
+      ],
+      deployments: [],
+      recoveries: [],
+      caller_bindings: [],
+    });
+    const spark = {
+      ...host({ kind: "spark" }),
+      id: "spark-e4ee",
+      platform: "linux",
+      comfyMonitoring: true,
+    } as unknown as SparkSnapshot;
+    const { container } = render(<OverviewPage sparks={[spark]} onSelectSpark={vi.fn()} />);
+    await flush();
+    await flush();
+
+    const bar = container.querySelector(".ov-media-bar")!;
+    expect(bar).not.toBeNull();
+    expect(bar.textContent).toContain("Media · 1 ready");
+    expect(container.querySelector(".ov-launch--media")).toBeNull();
+
+    const showBtn = [...bar.querySelectorAll("button")].find((b) => b.textContent === "Show")!;
+    act(() => showBtn.click());
+    expect(container.querySelector(".ov-launch--media")).not.toBeNull();
   });
 });

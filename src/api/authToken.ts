@@ -12,9 +12,24 @@
 
 const STORAGE_KEY = "sparkdashToken";
 
+/** Printable ASCII (0x20–0x7E) only — safe for HTTP Authorization headers (Fetch ByteString). */
+const VALID_TOKEN_RE = /^[\x20-\x7e]+$/;
+
+export function isValidToken(token: string): boolean {
+  return VALID_TOKEN_RE.test(token);
+}
+
 export function getToken(): string {
   try {
-    return (typeof localStorage !== "undefined" && localStorage.getItem(STORAGE_KEY)) || "";
+    if (typeof localStorage === "undefined") return "";
+    const raw = localStorage.getItem(STORAGE_KEY) || "";
+    if (!raw) return "";
+    const trimmed = raw.trim();
+    if (!isValidToken(trimmed)) {
+      localStorage.removeItem(STORAGE_KEY);
+      return "";
+    }
+    return trimmed;
   } catch {
     return "";
   }
@@ -26,6 +41,7 @@ export function setToken(token: string): void {
     clearToken();
     return;
   }
+  if (!isValidToken(next)) return;
   if (next === getToken()) return;
   try {
     localStorage.setItem(STORAGE_KEY, next);
@@ -46,7 +62,8 @@ export function clearToken(): void {
 }
 
 export function authHeaders(token: string = getToken()): Record<string, string> {
-  return token ? { Authorization: `Bearer ${token}` } : {};
+  const trimmed = token.trim();
+  return isValidToken(trimmed) ? { Authorization: `Bearer ${trimmed}` } : {};
 }
 
 // ─── Signals ──────────────────────────────────────────────

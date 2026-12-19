@@ -6,6 +6,8 @@ import type { GpuDevice, SparkSnapshot } from "../../api/types";
 import { resolveSparkRole } from "../../api/sparkRole";
 import { usableHead } from "../../shared/sparkHead";
 import { wakeSpark } from "../../api/client";
+import { startMediaModel, stopMediaModel, type MediaModelRecord } from "../../api/mediaClient";
+import { invalidateMediaModels, useMediaModels } from "../../hooks/mediaModelsCache";
 import { backendLabel } from "../../shared/llmBackends";
 import { formatDiskSize, formatMb } from "../../shared/formatBytes";
 import { shortProcessName } from "../../shared/processName";
@@ -198,6 +200,41 @@ function SparkCardImpl({
 
   const comfy = spark.comfyMonitoring ? spark.metrics?.comfy : undefined;
   const hermes = spark.hermes;
+  const mediaEnabled = online && spark.kind === "spark" && spark.platform !== "windows";
+  const { data: media, refresh: refreshMedia } = useMediaModels(spark.id, mediaEnabled);
+  const [mediaBusy, setMediaBusy] = useState<string | null>(null);
+  const [mediaErr, setMediaErr] = useState<string | null>(null);
+  const [modelTab, setModelTab] = useState<"llm" | "media">("llm");
+  const [mediaExpanded, setMediaExpanded] = useState(false);
+
+  const mediaModules = media?.available && (media.models?.length ?? 0) > 0
+    ? (["comfy", "voice", "music"] as const)
+        .map((mod) => {
+          const rep = media.models.find((m) => m.module === mod);
+          if (!rep) return null;
+          return { mod, rep };
+        })
+        .filter((x): x is { mod: "comfy" | "voice" | "music"; rep: MediaModelRecord } => x !== null)
+    : [];
+  const mediaActiveCount = mediaModules.filter(
+    ({ rep }) => rep.status === "ready" || rep.status === "busy" || rep.status === "starting"
+  ).length;
+
+  async function toggleMediaModule(mod: "comfy" | "voice" | "music", rep: MediaModelRecord) {
+    if (mediaBusy) return;
+    setMediaErr(null);
+    setMediaBusy(mod);
+    try {
+      if (rep.status === "ready") await stopMediaModel(spark.id, rep.model_id);
+      else await startMediaModel(spark.id, rep.model_id);
+      invalidateMediaModels(spark.id);
+      await refreshMedia(true);
+    } catch (err) {
+      setMediaErr(err instanceof Error ? err.message : String(err));
+    } finally {
+      setMediaBusy(null);
+    }
+  }
 
   const roleText = role === "head" ? t("card.roleHead") : role === "worker" ? t("card.roleWorker") : t("card.roleStandalone");
   const roleTitle =
@@ -331,7 +368,11 @@ function SparkCardImpl({
       {online && cacheChip ? <Tag title={cacheChipTitle}>{cacheChip}</Tag> : null}
       {comfy !== undefined || spark.comfyMonitoring ? (
         !comfy?.available ? (
-          <Tag title={t("card.comfyUnavailable")}>Comfy</Tag>
+          media?.available ? (
+            <Tag title={t("card.comfyStandbyTitle")}>{t("card.comfyStandby")}</Tag>
+          ) : (
+            <Tag title={t("card.comfyUnavailable")}>Comfy</Tag>
+          )
         ) : (comfy.queueRunning ?? 0) > 0 ? (
           <Tag tone="info" title={comfy.activeJob?.title ? t("card.comfyRunningTitle", { title: comfy.activeJob.title }) : t("card.comfyJobRunning")}>
             <ImageIcon className="h-3.5 w-3.5" />
@@ -473,7 +514,169 @@ function SparkCardImpl({
               ) : null}
             </div>
           </div>
-          {showLauncher ? <ModelLauncher spark={spark} onOpen={onSelect} busy={loadingHint} busyHolders={gpuHolders.length > 0} suggestWorkerRole={suggestWorkerRole} freeMb={memTotal > 0 ? memAvail : null} lowFreeMb={HEADROOM_THRESHOLDS_MB[memoryModelFor(spark.kind, spark.platform)].low} /> : null}
+          {showLauncher && mediaModules.length > 0 ? (
+            <div className="ov-launch-tabs">
+              <div className="seg" role="tablist" aria-label={t("media.tabsAria")}>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={modelTab === "llm"}
+                  className={modelTab === "llm" ? "is-on" : ""}
+                  onClick={() => setModelTab("llm")}
+                >
+                  {t("media.tabLlm")}
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={modelTab === "media"}
+                  className={modelTab === "media" ? "is-on" : ""}
+                  onClick={() => setModelTab("media")}
+                >
+                  {mediaActiveCount > 0
+                    ? t("media.tabMediaActive", { active: mediaActiveCount })
+                    : t("media.tabMedia")}
+                  {mediaActiveCount > 0 ? <i className="ov-tab-dot" aria-hidden /> : null}
+                </button>
+              </div>
+              {modelTab === "llm" ? (
+                <ModelLauncher spark={spark} onOpen={onSelect} busy={loadingHint} busyHolders={gpuHolders.length > 0} suggestWorkerRole={suggestWorkerRole} freeMb={memTotal > 0 ? memAvail : null} lowFreeMb={HEADROOM_THRESHOLDS_MB[memoryModelFor(spark.kind, spark.platform)].low} />
+              ) : (
+                <div className="ov-launch ov-launch--media">
+                  <ul className="ov-launch__list">
+                    {mediaModules.map(({ mod, rep }) => {
+                      const isReady = rep.status === "ready";
+                      const isBusy = mediaBusy !== null || rep.status === "busy" || rep.status === "starting" || rep.status === "stopping";
+                      const label =
+                        mod === "comfy"
+                          ? t("media.modComfy")
+                          : mod === "voice"
+                            ? t("media.modVoice")
+                            : t("media.modMusic");
+                      const portNote =
+                        mod === "comfy"
+                          ? ":8190"
+                          : mod === "voice"
+                            ? t("media.modVoiceTag")
+                            : t("media.modMusicTag");
+                      const actionLabel =
+                        mediaBusy === mod
+                          ? "…"
+                          : isReady
+                            ? mod === "comfy"
+                              ? t("media.stop")
+                              : t("media.release")
+                            : mod === "comfy"
+                              ? t("media.start")
+                              : t("media.warmup");
+                      return (
+                        <li key={mod}>
+                          <span className="ov-launch__name">{label}</span>
+                          <span className="ov-launch__port mono">{portNote}</span>
+                          <Tag tone={isReady ? "good" : rep.status === "busy" ? "info" : "neutral"}>
+                            {isReady ? t("media.ready") : rep.status === "busy" ? t("media.busy") : t("media.standby")}
+                          </Tag>
+                          <button
+                            type="button"
+                            className={isReady ? "btn btn--sm" : "btn btn--sm btn--primary"}
+                            disabled={isBusy}
+                            onClick={() => void toggleMediaModule(mod, rep)}
+                          >
+                            {actionLabel}
+                          </button>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                  {mediaErr ? <div className="ov-launch__err" role="alert">{mediaErr}</div> : null}
+                  {onSelect ? (
+                    <div className="ov-launch__more">
+                      <button type="button" className="btn btn--sm btn--ghost" onClick={() => onSelect(spark.id)}>
+                        {t("media.manageAll", { count: media?.models?.length ?? 0 })}
+                      </button>
+                    </div>
+                  ) : null}
+                </div>
+              )}
+            </div>
+          ) : showLauncher ? (
+            <ModelLauncher spark={spark} onOpen={onSelect} busy={loadingHint} busyHolders={gpuHolders.length > 0} suggestWorkerRole={suggestWorkerRole} freeMb={memTotal > 0 ? memAvail : null} lowFreeMb={HEADROOM_THRESHOLDS_MB[memoryModelFor(spark.kind, spark.platform)].low} />
+          ) : mediaModules.length > 0 ? (
+            <div className="ov-media-bar">
+              <div className="ov-media-bar__row">
+                <span className="ov-media-bar__label">{t("media.cardTitle")}</span>
+                <Tag tone={mediaActiveCount > 0 ? "good" : "neutral"}>
+                  {mediaActiveCount > 0
+                    ? t("media.tabMediaActive", { active: mediaActiveCount })
+                    : t("media.standby")}
+                </Tag>
+                <button
+                  type="button"
+                  className="btn btn--sm btn--ghost"
+                  onClick={() => setMediaExpanded((v) => !v)}
+                >
+                  {mediaExpanded ? t("media.collapse") : t("media.expand")}
+                </button>
+              </div>
+              {mediaExpanded ? (
+                <div className="ov-launch ov-launch--media">
+                  <ul className="ov-launch__list">
+                    {mediaModules.map(({ mod, rep }) => {
+                      const isReady = rep.status === "ready";
+                      const isBusy = mediaBusy !== null || rep.status === "busy" || rep.status === "starting" || rep.status === "stopping";
+                      const label =
+                        mod === "comfy"
+                          ? t("media.modComfy")
+                          : mod === "voice"
+                            ? t("media.modVoice")
+                            : t("media.modMusic");
+                      const portNote =
+                        mod === "comfy"
+                          ? ":8190"
+                          : mod === "voice"
+                            ? t("media.modVoiceTag")
+                            : t("media.modMusicTag");
+                      const actionLabel =
+                        mediaBusy === mod
+                          ? "…"
+                          : isReady
+                            ? mod === "comfy"
+                              ? t("media.stop")
+                              : t("media.release")
+                            : mod === "comfy"
+                              ? t("media.start")
+                              : t("media.warmup");
+                      return (
+                        <li key={mod}>
+                          <span className="ov-launch__name">{label}</span>
+                          <span className="ov-launch__port mono">{portNote}</span>
+                          <Tag tone={isReady ? "good" : rep.status === "busy" ? "info" : "neutral"}>
+                            {isReady ? t("media.ready") : rep.status === "busy" ? t("media.busy") : t("media.standby")}
+                          </Tag>
+                          <button
+                            type="button"
+                            className={isReady ? "btn btn--sm" : "btn btn--sm btn--primary"}
+                            disabled={isBusy}
+                            onClick={() => void toggleMediaModule(mod, rep)}
+                          >
+                            {actionLabel}
+                          </button>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                  {mediaErr ? <div className="ov-launch__err" role="alert">{mediaErr}</div> : null}
+                  {onSelect ? (
+                    <div className="ov-launch__more">
+                      <button type="button" className="btn btn--sm btn--ghost" onClick={() => onSelect(spark.id)}>
+                        {t("media.manageAll", { count: media?.models?.length ?? 0 })}
+                      </button>
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
           {role === "worker" ? (
             <div className="ov-launch ov-launch--worker">
               <div className="eyebrow">{t("card.workerOfLabel")}</div>

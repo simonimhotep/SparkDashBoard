@@ -40,6 +40,8 @@ import { SudoVault } from "./storage/sudoVault.js";
 import { ElevatedDeleteAcks } from "./storage/ackStore.js";
 import { decryptSecret, encryptSecret } from "./secretsStore.js";
 import { registerStorageRoutes } from "./storage/routes.js";
+import { MediaClient } from "./media/MediaClient.js";
+import { registerMediaRoutes } from "./media/routes.js";
 import {
   backendForPort,
   decodeBenchManager,
@@ -2598,6 +2600,15 @@ registerStorageRoutes(app, {
     launchers: launcherStore.list(spark.id),
     llm: monitors.get(spark.id)?.snapshot()?.metrics?.llm ?? [],
   }),
+});
+
+registerMediaRoutes(app, {
+  registry,
+  mediaClient: new MediaClient(),
+  allowRead: (req) => allowStorageRead(principalKey(req)),
+  allowChange: (req) => allowDestructive(principalKey(req)) && allowGlobalDestructive(clientKey(req)),
+  rejectLimited,
+  recordEvent,
 });
 
 app.post("/api/sparks/:id/wake", async (req, res) => {

@@ -6,6 +6,9 @@ const fetchLaunchers = vi.fn();
 const runLauncher = vi.fn();
 const reorderLaunchers = vi.fn();
 const fetchRuntimeControl = vi.fn();
+const fetchMediaModels = vi.fn();
+const startMediaModel = vi.fn();
+const stopMediaModel = vi.fn();
 vi.mock("../../api/client", () => ({
   fetchRuntimeControl: (...a: unknown[]) => fetchRuntimeControl(...a),
   startMacRuntime: vi.fn(),
@@ -21,9 +24,19 @@ vi.mock("../../api/client", () => ({
   // The Add-a-model dialog scans on open; keep it pending so the validation alert is the only one.
   discoverModels: vi.fn(() => new Promise(() => {})),
 }));
+vi.mock("../../api/mediaClient", () => ({
+  fetchMediaModels: (...a: unknown[]) => fetchMediaModels(...a),
+  startMediaModel: (...a: unknown[]) => startMediaModel(...a),
+  stopMediaModel: (...a: unknown[]) => stopMediaModel(...a),
+  recheckRestoreMedia: vi.fn(),
+  forceRestoreMedia: vi.fn(),
+  updateDeploymentPreempt: vi.fn(),
+  updateCallerBinding: vi.fn(),
+}));
 
 import type { LauncherJob } from "../../api/types";
 import { _resetLauncherCache } from "../../hooks/launcherCache";
+import { _resetMediaModelsCache } from "../../hooks/mediaModelsCache";
 import { appendLines } from "../../hooks/useLauncherJob";
 import { makeSpark } from "../../testing/fixtures";
 import { flush, render } from "../../testing/render";
@@ -285,5 +298,95 @@ describe("reordering the model list", () => {
     await tick();
     expect(reorderLaunchers).not.toHaveBeenCalled();
     expect(names(container)).toEqual(["Alpha", "Beta", "Gamma"]);
+  });
+});
+
+describe("Studio media models inside native Models panel", () => {
+  const sampleMedia = {
+    available: true,
+    studio_ok: true,
+    memory: { available_mb: 121000, total_mb: 124544, floor_mb: 12454, headroom_mb: 108546, releasable_mb: 0 },
+    models: [
+      { model_id: "flux3k-fast", kind: "image", display_name: "FLUX3-K Fast", module: "comfy", shared_with: ["fasth3", "sfx-foley"], load_policy: "shared_module", idle_unload_s: null, enabled: true, mcp_core: true, available: true, status: "ready", loaded: true, held_mb: 1200, idle: true, busy_reason: null, observed_at: 1000 },
+      { model_id: "fasth3", kind: "video", display_name: "FastH3", module: "comfy", shared_with: ["flux3k-fast", "sfx-foley"], load_policy: "shared_module", idle_unload_s: null, enabled: true, mcp_core: true, available: true, status: "ready", loaded: true, held_mb: 1200, idle: true, busy_reason: null, observed_at: 1000 },
+      { model_id: "drama-3", kind: "voice", display_name: "Fish Audio Drama 3", module: "voice", shared_with: [], load_policy: "lazy_on_demand", idle_unload_s: 300, enabled: true, mcp_core: true, available: true, status: "stopped", loaded: false, held_mb: 0, idle: false, busy_reason: null, observed_at: 1000 },
+      { model_id: "yue2-3b", kind: "music", display_name: "YuE2 3B", module: "music", shared_with: ["music3"], load_policy: "lazy_on_demand", idle_unload_s: 300, enabled: true, mcp_core: false, available: true, status: "stopped", loaded: false, held_mb: 0, idle: false, busy_reason: null, observed_at: 1000 },
+      { model_id: "music3", kind: "music", display_name: "MiniMax-Music3", module: "music", shared_with: ["yue2-3b"], load_policy: "lazy_on_demand", idle_unload_s: 300, enabled: true, mcp_core: false, available: true, status: "stopped", loaded: false, held_mb: 0, idle: false, busy_reason: null, observed_at: 1000 },
+      { model_id: "sfx-foley", kind: "sound", display_name: "Sound-Comfy", module: "comfy", shared_with: ["flux3k-fast", "fasth3"], load_policy: "shared_module", idle_unload_s: null, enabled: true, mcp_core: false, available: true, status: "ready", loaded: true, held_mb: 1200, idle: true, busy_reason: null, observed_at: 1000 },
+    ],
+    deployments: [
+      { deployment_id: "atomicchat-fp8", display_name: "AtomicChat-FP8", kind: "container", host: "127.0.0.1", enabled: true, allow_media_preempt: false, state: "stopped", healthy: null, in_flight: null, can_stop_safely: true, paused_by_service: false, pause_operation_id: null },
+    ],
+    recoveries: [],
+    caller_bindings: [],
+  };
+
+  beforeEach(() => {
+    _resetLauncherCache();
+    _resetMediaModelsCache();
+    fetchLaunchers.mockResolvedValue({ launchers: [], job: null, statuses: {} });
+    fetchMediaModels.mockResolvedValue(sampleMedia);
+    startMediaModel.mockResolvedValue({ ok: true });
+    stopMediaModel.mockResolvedValue({ ok: true });
+  });
+
+  afterEach(() => {
+    _resetMediaModelsCache();
+    fetchMediaModels.mockReset();
+    startMediaModel.mockReset();
+    stopMediaModel.mockReset();
+  });
+
+  it("splits LLMs and Studio media models into two tabs with inline confirm and drawers", async () => {
+    const spark = { ...makeSpark("spark-e4ee"), kind: "spark" as const, platform: "linux" as const };
+    const { container } = render(<LlmModelsPanel spark={spark} />);
+    await flush();
+    await flush();
+
+    expect(container.querySelector(".panel-title")?.textContent).toBe("Models");
+    // Default tab is LLMs: media rows hidden, header only shows Add model.
+    expect(container.querySelectorAll(".sp-launch--media")).toHaveLength(0);
+    expect(container.textContent).not.toContain("LLM Preempt");
+    expect(container.textContent).toContain("Add model");
+
+    // Switch to Media tab (3/6 active in sampleMedia).
+    const mediaTab = [...container.querySelectorAll('[role="tab"]')].find((b) =>
+      b.textContent?.includes("Media (3/6)")
+    ) as HTMLButtonElement;
+    expect(mediaTab).toBeTruthy();
+    act(() => mediaTab.click());
+
+    expect(container.querySelectorAll(".sp-launch--media")).toHaveLength(6);
+    expect(container.textContent).toContain("FLUX3-K Fast");
+    expect(container.textContent).toContain("Fish Audio Drama 3");
+    expect(container.textContent).toContain("Sound-Comfy");
+
+    const fluxRow = [...container.querySelectorAll(".sp-launch--media")].find((r) =>
+      r.textContent?.includes("FLUX3-K Fast")
+    )!;
+    const stopBtn = [...fluxRow.querySelectorAll("button")].find((b) => b.textContent === "Stop")!;
+    act(() => stopBtn.click());
+    expect(stopMediaModel).not.toHaveBeenCalled();
+    expect(fluxRow.textContent).toContain("Stops shared 'comfy'");
+
+    const confirmBtn = [...fluxRow.querySelectorAll("button")].find((b) => b.textContent === "Stop Shared Module")!;
+    await act(async () => confirmBtn.click());
+    await flush();
+    expect(stopMediaModel).toHaveBeenCalledWith("spark-e4ee", "flux3k-fast");
+
+    const preemptBtn = [...container.querySelectorAll("button")].find((b) => b.textContent === "LLM Preempt")!;
+    act(() => preemptBtn.click());
+    expect(container.textContent).toContain("AtomicChat-FP8");
+    const mcpBtn = [...container.querySelectorAll("button")].find((b) => b.textContent === "Agent MCP")!;
+    act(() => mcpBtn.click());
+    expect(container.textContent).toContain("DSH (~/.dsh/cordis.patch.yml)");
+
+    // Switch back to LLMs tab: media rows hidden again.
+    const llmTab = [...container.querySelectorAll('[role="tab"]')].find((b) =>
+      b.textContent?.includes("LLMs (0)")
+    ) as HTMLButtonElement;
+    act(() => llmTab.click());
+    expect(container.querySelectorAll(".sp-launch--media")).toHaveLength(0);
+    expect(container.textContent).toContain("Add model");
   });
 });

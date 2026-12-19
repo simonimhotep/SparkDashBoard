@@ -78,6 +78,117 @@
   color: var(--color-muted);
   opacity: 0.6;
 }
+/* ─── Studio media integration inside Models & ComfyUI panels ─── */
+.sp .sp-models__head-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.sp .sp-models__tabs {
+  display: flex;
+  align-items: center;
+}
+.sp .sp-models__tabs .seg {
+  width: 100%;
+}
+.sp .sp-models__tabs .seg > button {
+  flex: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+.sp-tab-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--color-success);
+}
+.sp .sp-models__media {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.sp .sp-models__subhead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+}
+.sp .sp-models__drawer {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--color-border);
+  border-radius: 10px;
+  background: var(--color-surface-elevated);
+}
+.sp .sp-models__drawer--warn {
+  border-color: color-mix(in srgb, var(--color-warning) 55%, var(--color-border));
+}
+.sp .sp-models__drawer--danger {
+  border-color: var(--color-danger);
+}
+.sp .sp-models__recovery {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.sp .sp-models__binding {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--color-border);
+}
+.sp .sp-models__binding-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.sp .sp-models__bindings {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  font-size: 11.5px;
+  color: var(--color-muted);
+}
+.sp .sp-models__snippet {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.sp .sp-models__snippet-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--color-muted-strong);
+}
+.sp .sp-models__snippet pre {
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+  overflow-x: auto;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--color-text);
+}
+.sp .sp-comfy-standby {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+
 .sp-header__actions,
 .sp-mobile-actions {
   align-items: center;

@@ -7,6 +7,7 @@ import { useFocusTrap } from "../hooks/useFocusTrap";
 import {
   fetchAuthStatus,
   getToken,
+  isValidToken,
   onAuthRequired,
   setToken,
   type AuthPromptReason,
@@ -19,7 +20,7 @@ interface AccessTokenDialogProps {
   onClose: (saved?: boolean) => void;
 }
 
-type AccessTokenError = "rejected" | "savedRejected";
+type AccessTokenError = "rejected" | "savedRejected" | "invalidFormat";
 
 export function AccessTokenDialog({ open, reason, onClose }: AccessTokenDialogProps) {
   const { t } = useTranslation("devices");
@@ -61,6 +62,10 @@ export function AccessTokenDialog({ open, reason, onClose }: AccessTokenDialogPr
 
   const handleSave = async () => {
     if (!candidate || submitting) return;
+    if (!isValidToken(candidate)) {
+      setError("invalidFormat");
+      return;
+    }
     setSubmitting(true);
     setError(null);
     try {
@@ -132,7 +137,11 @@ export function AccessTokenDialog({ open, reason, onClose }: AccessTokenDialogPr
 
           {error && (
             <div role="alert" className="rounded bg-danger/20 px-3 py-2 text-xs text-danger">
-              {error === "rejected" ? t("accessToken.errors.rejected") : t("accessToken.errors.savedRejected")}
+              {error === "invalidFormat"
+                ? t("accessToken.errors.invalidFormat")
+                : error === "rejected"
+                  ? t("accessToken.errors.rejected")
+                  : t("accessToken.errors.savedRejected")}
             </div>
           )}
         </div>

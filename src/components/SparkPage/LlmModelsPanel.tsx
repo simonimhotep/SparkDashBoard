@@ -20,7 +20,18 @@ import {
 import { CSS } from "@dnd-kit/utilities";
 import type { LauncherAction, LauncherJob, LauncherRunState, LlmLauncher, SparkSnapshot } from "../../api/types";
 import { removeLauncher, reorderLaunchers, runLauncher } from "../../api/client";
+import {
+  forceRestoreMedia,
+  recheckRestoreMedia,
+  startMediaModel,
+  stopMediaModel,
+  updateCallerBinding,
+  updateDeploymentPreempt,
+  type MediaModelRecord,
+  type MediaRecoveryRecord,
+} from "../../api/mediaClient";
 import { fetchLaunchersCached, invalidateLaunchers, patchCachedStatus } from "../../hooks/launcherCache";
+import { invalidateMediaModels, useMediaModels } from "../../hooks/mediaModelsCache";
 import { useLauncherJob } from "../../hooks/useLauncherJob";
 import { LiveTerminal, terminalText } from "../ui/LiveTerminal";
 import { Panel } from "../ui/Panel";
@@ -31,6 +42,49 @@ import { RuntimeLauncher } from "./RuntimeLauncher";
 import { LlmLauncherDialog } from "./LlmLauncherDialog";
 
 const STATUS_REFRESH_MS = 20_000;
+const MEDIA_GROUP_ORDER: Array<MediaModelRecord["kind"]> = ["image", "video", "voice", "music", "sound"];
+
+const MCP_SNIPPET_DSH = `- insert:
+    - id: spark-media
+      name: "@deepseek-ai/dsh-mcp-client"
+      config:
+        serverName: spark-media
+        transport: stdio
+        command: ssh
+        args:
+          - -o
+          - BatchMode=yes
+          - <ssh-host>
+          - "MEDIA_MANAGER_PRINCIPAL=dsh MEDIA_MANAGER_TOKEN_FILE=~/.config/spark-media-manager/agent-dsh.token PYTHONPATH=~/.local/share/spark-media-manager /usr/bin/python3 -m spark_media_manager mcp"
+        toolCallTimeoutMs: 900000`;
+
+const MCP_SNIPPET_CLAUDE = `{
+  "mcpServers": {
+    "spark-media": {
+      "type": "stdio",
+      "command": "ssh",
+      "args": [
+        "-o",
+        "BatchMode=yes",
+        "<ssh-host>",
+        "MEDIA_MANAGER_PRINCIPAL=claude-code MEDIA_MANAGER_TOKEN_FILE=~/.config/spark-media-manager/agent-claude.token PYTHONPATH=~/.local/share/spark-media-manager /usr/bin/python3 -m spark_media_manager mcp"
+      ]
+    }
+  }
+}`;
+
+function mediaStatusTone(status: MediaModelRecord["status"]): TagTone {
+  if (status === "ready") return "good";
+  if (status === "busy" || status === "starting" || status === "stopping") return "info";
+  if (status === "unknown") return "bad";
+  return "neutral";
+}
+
+function fmtMediaMb(val: number | null | undefined): string {
+  if (val == null || !Number.isFinite(val)) return "—";
+  if (val >= 1024) return `${(val / 1024).toFixed(1)} GiB`;
+  return `${Math.round(val)} MiB`;
+}
 
 export function formatElapsed(ms: number): string {
   const s = Math.max(0, Math.floor(ms / 1000));
@@ -160,6 +214,19 @@ function LlmModelsPanelFor({ spark, className }: { spark: SparkSnapshot; classNa
   const [autoShow, toggleAutoShow] = useModelOutputPreference();
   const [queuedStart, setQueuedStart] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const mediaEnabled = spark.kind === "spark" && spark.platform !== "windows";
+  const { data: media, refresh: refreshMedia } = useMediaModels(sparkId, mediaEnabled);
+  const [mediaBusyKey, setMediaBusyKey] = useState<string | null>(null);
+  const [mediaError, setMediaError] = useState<string | null>(null);
+  const [mediaConfirmStop, setMediaConfirmStop] = useState<string | null>(null);
+  const [forceTarget, setForceTarget] = useState<MediaRecoveryRecord | null>(null);
+  const [forceAck, setForceAck] = useState(false);
+  const [showPreempt, setShowPreempt] = useState(false);
+  const [showGuide, setShowGuide] = useState(false);
+  const [bindPrincipal, setBindPrincipal] = useState("dsh");
+  const [bindDeployment, setBindDeployment] = useState("");
+  const [copiedMcp, setCopiedMcp] = useState<"dsh" | "claude" | null>(null);
+  const [activeTab, setActiveTab] = useState<"llm" | "media">("llm");
   const { job, lines, partial, truncated, error: jobError, follow, cancel } = useLauncherJob(sparkId);
   const adoptedRef = useRef(false);
   // Saves of a new order still in flight: a refresh that lands meanwhile must not put the old order back.
@@ -310,6 +377,144 @@ function LlmModelsPanelFor({ spark, className }: { spark: SparkSnapshot; classNa
   const byId = useMemo(() => new Map(launchers.map((l) => [l.id, l])), [launchers]);
   const showTerminal = Boolean(job) && termOpen;
 
+  useEffect(() => {
+    if (!bindDeployment && media?.deployments?.length) {
+      setBindDeployment(media.deployments[0].deployment_id);
+    }
+  }, [bindDeployment, media?.deployments]);
+
+  const mediaAvailable = Boolean(media?.available && (media.models?.length ?? 0) > 0);
+  const sortedMediaModels = useMemo(() => {
+    if (!media?.available) return [];
+    const rank = (kind: MediaModelRecord["kind"]) => MEDIA_GROUP_ORDER.indexOf(kind);
+    return [...(media.models ?? [])].sort((a, b) => rank(a.kind) - rank(b.kind));
+  }, [media]);
+  const openRecoveries = (media?.recoveries ?? []).filter((r) =>
+    ["release_unconfirmed", "restore_failed", "paused", "unknown"].includes(r.state)
+  );
+
+  const runMediaAction = useCallback(
+    async (key: string, fn: () => Promise<unknown>) => {
+      setMediaBusyKey(key);
+      setMediaError(null);
+      try {
+        await fn();
+        invalidateMediaModels(sparkId);
+        await refreshMedia(true);
+      } catch (err) {
+        setMediaError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setMediaBusyKey(null);
+      }
+    },
+    [sparkId, refreshMedia]
+  );
+
+  const copyMcp = async (which: "dsh" | "claude", text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedMcp(which);
+      window.setTimeout(() => setCopiedMcp(null), 1500);
+    } catch {
+      /* clipboard blocked */
+    }
+  };
+
+  const mediaStatusLabel = (s: MediaModelRecord["status"]) => {
+    if (s === "ready") return t("media.status.ready");
+    if (s === "busy") return t("media.status.busy");
+    if (s === "starting") return t("media.status.starting");
+    if (s === "stopping") return t("media.status.stopping");
+    if (s === "unknown") return t("media.status.unknown");
+    return t("media.status.stopped");
+  };
+
+  const mediaGroupLabel = (kind: MediaModelRecord["kind"]) => {
+    if (kind === "image") return t("media.group.image");
+    if (kind === "video") return t("media.group.video");
+    if (kind === "voice") return t("media.group.voice");
+    if (kind === "music") return t("media.group.music");
+    return t("media.group.sound");
+  };
+
+  const mediaRows = sortedMediaModels.map((m) => {
+    const busyRow = mediaBusyKey !== null || m.status === "busy" || m.status === "unknown";
+    const isLazy = m.load_policy === "lazy_on_demand";
+    const startLabel = isLazy ? t("media.warmupNoteBtn") : t("media.start");
+    const stopLabel = isLazy ? t("media.releaseIdle") : t("media.stop");
+    const confirmingStop = mediaConfirmStop === m.model_id;
+    const isReady = m.status === "ready";
+    const isStopped = m.status === "stopped";
+    const locationText = m.module === "comfy" ? "comfy :8190" : `studio :7870 · ${m.module}`;
+    const policyText = isLazy
+      ? t("media.policyLazy", { seconds: m.idle_unload_s ?? 300 })
+      : t("media.policyShared");
+    return (
+      <li key={m.model_id} className="sp-launch sp-launch--media" data-state={m.status}>
+        <div className="sp-launch__main">
+          <div className="sp-launch__title">
+            <b>{m.display_name}</b>
+            <Tag tone={mediaStatusTone(m.status)}>{mediaStatusLabel(m.status)}</Tag>
+            <Tag tone="neutral">{mediaGroupLabel(m.kind)}</Tag>
+          </div>
+          <div className="sp-launch__dir mono">{locationText}</div>
+          <div className="sp-launch__notes">
+            {policyText}
+            {m.shared_with.length > 0 ? ` · ${t("media.sharedWith", { models: m.shared_with.join(", ") })}` : ""}
+            {m.busy_reason ? ` · ${m.busy_reason}` : ""}
+          </div>
+        </div>
+        <div className="sp-launch__actions">
+          {confirmingStop ? (
+            <>
+              <span className="sp-launch__ask">
+                {t("media.confirmStopShort", { module: m.module, shared: m.shared_with.join(", ") })}
+              </span>
+              <button
+                type="button"
+                className="btn btn--sm btn--danger"
+                disabled={mediaBusyKey !== null}
+                onClick={() => {
+                  setMediaConfirmStop(null);
+                  void runMediaAction(`stop:${m.model_id}`, () => stopMediaModel(sparkId, m.model_id));
+                }}
+              >
+                {t("media.confirmStopAction")}
+              </button>
+              <button type="button" className="btn btn--sm btn--ghost" onClick={() => setMediaConfirmStop(null)}>
+                {t("media.cancel")}
+              </button>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                className={isReady ? "btn btn--sm btn--danger" : "btn btn--sm"}
+                disabled={busyRow || isStopped}
+                onClick={() => {
+                  if (m.shared_with.length > 0) setMediaConfirmStop(m.model_id);
+                  else void runMediaAction(`stop:${m.model_id}`, () => stopMediaModel(sparkId, m.model_id));
+                }}
+              >
+                {stopLabel}
+              </button>
+              <button
+                type="button"
+                className={isStopped ? "btn btn--sm btn--primary" : "btn btn--sm"}
+                disabled={busyRow || isReady}
+                onClick={() =>
+                  void runMediaAction(`start:${m.model_id}`, () => startMediaModel(sparkId, m.model_id))
+                }
+              >
+                {mediaBusyKey === `start:${m.model_id}` ? t("media.status.starting") : startLabel}
+              </button>
+            </>
+          )}
+        </div>
+      </li>
+    );
+  });
+
   const rows = launchers.map((l) => {
     const state = statuses[l.id] ?? "unknown";
     const portIdx = l.port != null ? (spark.llmPorts ?? []).indexOf(l.port) : -1;
@@ -452,19 +657,164 @@ function LlmModelsPanelFor({ spark, className }: { spark: SparkSnapshot; classNa
     );
   });
 
+  const mediaActiveCount = sortedMediaModels.filter(
+    (m) => m.status === "ready" || m.status === "busy" || m.status === "starting"
+  ).length;
+  const llmActiveCount = launchers.filter((l) => {
+    const portIdx = l.port != null ? (spark.llmPorts ?? []).indexOf(l.port) : -1;
+    const live = portIdx >= 0 ? spark.metrics.llm?.[portIdx] : null;
+    return statuses[l.id] === "running" || Boolean(live?.available);
+  }).length;
+  const showMediaTab = mediaAvailable && activeTab === "media";
+
   return (
     <Panel
       title={t("models.models")}
       icon={<BotIcon className="h-4 w-4" />}
       className={className}
       actions={
-        <button type="button" className="btn btn--sm" onClick={() => setDialog({ open: true, launcher: null })}>
-          <PlusIcon className="h-3.5 w-3.5" />
-          {t("models.add")}
-        </button>
+        <div className="sp-models__head-actions">
+          {showMediaTab ? (
+            <>
+              <button
+                type="button"
+                className={showPreempt ? "btn btn--sm" : "btn btn--sm btn--ghost"}
+                onClick={() => setShowPreempt((v) => !v)}
+              >
+                {t("media.preemptToggle")}
+              </button>
+              <button
+                type="button"
+                className={showGuide ? "btn btn--sm" : "btn btn--sm btn--ghost"}
+                onClick={() => setShowGuide((v) => !v)}
+              >
+                {t("media.guideToggle")}
+              </button>
+            </>
+          ) : (
+            <button type="button" className="btn btn--sm" onClick={() => setDialog({ open: true, launcher: null })}>
+              <PlusIcon className="h-3.5 w-3.5" />
+              {t("models.add")}
+            </button>
+          )}
+        </div>
       }
     >
       <div className="sp-models">
+        {mediaAvailable && openRecoveries.length > 0 ? (
+          <div className="sp-models__drawer sp-models__drawer--warn" role="region" aria-label={t("media.recoveryHeading")}>
+            {openRecoveries.map((rec) => (
+              <div key={rec.operation_id} className="sp-models__recovery">
+                <div className="sp-models__subhead">
+                  <strong>{t("media.recoveryTitle", { target: rec.target, state: rec.state })}</strong>
+                  <Tag tone="bad">{rec.state}</Tag>
+                </div>
+                {rec.max_pause_exceeded && rec.state === "release_unconfirmed" ? (
+                  <p className="sp-models__error">{t("media.maxPauseExceeded")}</p>
+                ) : null}
+                <p className="sp-models__hint">
+                  {t("media.occupancyLine", {
+                    available: fmtMediaMb(rec.occupancy_snapshot?.mem_available_mb),
+                    free: fmtMediaMb(rec.occupancy_snapshot?.mem_free_mb),
+                    state: rec.occupancy_snapshot?.deployment_state ?? "unknown",
+                  })}
+                </p>
+                {rec.error ? <p className="sp-models__hint">{rec.error}</p> : null}
+                <div className="sp-launch__actions">
+                  <button
+                    type="button"
+                    className="btn btn--sm btn--primary"
+                    disabled={mediaBusyKey !== null}
+                    onClick={() =>
+                      void runMediaAction(`recheck:${rec.operation_id}`, () =>
+                        recheckRestoreMedia(sparkId, rec.operation_id)
+                      )
+                    }
+                  >
+                    {t("media.recheckAndRestore")}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn--sm btn--danger"
+                    disabled={mediaBusyKey !== null}
+                    onClick={() => {
+                      setForceTarget(rec);
+                      setForceAck(false);
+                    }}
+                  >
+                    {t("media.forceRestore")}
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : null}
+        {forceTarget ? (
+          <div className="sp-models__drawer sp-models__drawer--danger" role="alertdialog" aria-label={t("media.forceTitle")}>
+            <p className="sp-models__error">{t("media.forceWarning", { target: forceTarget.target })}</p>
+            <p className="sp-models__hint">
+              {t("media.occupancyLine", {
+                available: fmtMediaMb(forceTarget.occupancy_snapshot?.mem_available_mb),
+                free: fmtMediaMb(forceTarget.occupancy_snapshot?.mem_free_mb),
+                state: forceTarget.occupancy_snapshot?.deployment_state ?? "unknown",
+              })}
+            </p>
+            <label className="sp-models__pref">
+              <input type="checkbox" checked={forceAck} onChange={(e) => setForceAck(e.target.checked)} />
+              <span>{t("media.forceAckLabel")}</span>
+            </label>
+            <div className="sp-launch__actions">
+              <button
+                type="button"
+                className="btn btn--sm btn--danger"
+                disabled={!forceAck || mediaBusyKey !== null}
+                onClick={() => {
+                  const target = forceTarget;
+                  setForceTarget(null);
+                  setForceAck(false);
+                  void runMediaAction(`force:${target.operation_id}`, () =>
+                    forceRestoreMedia(sparkId, target.operation_id)
+                  );
+                }}
+              >
+                {t("media.forceConfirmAction")}
+              </button>
+              <button type="button" className="btn btn--sm btn--ghost" onClick={() => setForceTarget(null)}>
+                {t("media.cancel")}
+              </button>
+            </div>
+          </div>
+        ) : null}
+        {mediaAvailable ? (
+          <div className="sp-models__tabs">
+            <div className="seg" role="tablist" aria-label={t("models.tabsAria")}>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={!showMediaTab}
+                className={!showMediaTab ? "is-on" : ""}
+                onClick={() => setActiveTab("llm")}
+              >
+                {t("models.tabLlm", { count: launchers.length })}
+                {llmActiveCount > 0 ? <i className="sp-tab-dot" aria-hidden /> : null}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={showMediaTab}
+                className={showMediaTab ? "is-on" : ""}
+                onClick={() => setActiveTab("media")}
+              >
+                {mediaActiveCount > 0
+                  ? t("models.tabMediaActive", { count: sortedMediaModels.length, active: mediaActiveCount })
+                  : t("models.tabMedia", { count: sortedMediaModels.length })}
+                {mediaActiveCount > 0 ? <i className="sp-tab-dot" aria-hidden /> : null}
+              </button>
+            </div>
+          </div>
+        ) : null}
+        {!showMediaTab ? (
+          <>
         {loadError ? (
           <p className="sp-models__error" role="alert">
             {t("models.loadFailed", { error: loadError })}
@@ -548,6 +898,155 @@ function LlmModelsPanelFor({ spark, className }: { spark: SparkSnapshot; classNa
           <input type="checkbox" checked={autoShow} onChange={(e) => toggleAutoShow(e.target.checked)} />
           <span>{t("models.autoShow")}</span>
         </label>
+          </>
+        ) : null}
+
+        {showMediaTab ? (
+          <section className="sp-models__media" aria-label={t("media.title")}>
+            {media?.memory ? (
+              <div className="sp-models__subhead">
+                <span className="sp-models__hint">
+                  {t("media.memorySummary", {
+                    available: fmtMediaMb(media.memory.available_mb),
+                    headroom: fmtMediaMb(media.memory.headroom_mb),
+                  })}
+                </span>
+              </div>
+            ) : null}
+            {mediaError ? (
+              <p className="sp-models__error" role="alert">
+                {mediaError}
+              </p>
+            ) : null}
+            <ul className="sp-models__list">{mediaRows}</ul>
+
+            {showPreempt && media?.available ? (
+              <div className="sp-models__drawer">
+                <div className="sp-models__subhead">
+                  <span className="eyebrow">{t("media.preemptTitle")}</span>
+                </div>
+                <p className="sp-models__hint">{t("media.directDisconnectNotice")}</p>
+                <ul className="sp-models__list">
+                  {media.deployments.map((dep) => {
+                    const toggleDisabled = mediaBusyKey !== null || !dep.enabled || dep.kind === "external-readonly";
+                    return (
+                      <li key={dep.deployment_id} className="sp-launch sp-launch--media">
+                        <div className="sp-launch__main">
+                          <div className="sp-launch__title">
+                            <b>{dep.display_name}</b>
+                            <Tag tone={dep.state === "running" ? "good" : dep.state === "external" ? "info" : "neutral"}>
+                              {dep.state}
+                            </Tag>
+                          </div>
+                          <div className="sp-launch__notes">
+                            {dep.kind}
+                            {dep.disabled_reason ? ` · ${dep.disabled_reason}` : ""}
+                            {dep.reason ? ` · ${dep.reason}` : ""}
+                          </div>
+                        </div>
+                        <div className="sp-launch__actions">
+                          <button
+                            type="button"
+                            className={dep.allow_media_preempt ? "btn btn--sm btn--primary" : "btn btn--sm"}
+                            disabled={toggleDisabled}
+                            onClick={() =>
+                              void runMediaAction(`preempt:${dep.deployment_id}`, () =>
+                                updateDeploymentPreempt(
+                                  sparkId,
+                                  dep.deployment_id,
+                                  !dep.allow_media_preempt,
+                                  "sparkDash UI toggle"
+                                )
+                              )
+                            }
+                          >
+                            {dep.allow_media_preempt ? t("media.preemptOn") : t("media.preemptOff")}
+                          </button>
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+                <div className="sp-models__binding">
+                  <span className="sp-models__hint">{t("media.bindingTitle")}</span>
+                  <div className="sp-models__binding-row">
+                    <input
+                      type="text"
+                      className="sp-input"
+                      value={bindPrincipal}
+                      onChange={(e) => setBindPrincipal(e.target.value)}
+                      aria-label={t("media.bindingPrincipal")}
+                    />
+                    <select
+                      className="sp-input"
+                      value={bindDeployment}
+                      onChange={(e) => setBindDeployment(e.target.value)}
+                      aria-label={t("media.bindingDeployment")}
+                    >
+                      {media.deployments.map((d) => (
+                        <option key={d.deployment_id} value={d.deployment_id}>
+                          {d.deployment_id}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      className="btn btn--sm btn--primary"
+                      disabled={mediaBusyKey !== null || !bindPrincipal.trim() || !bindDeployment}
+                      onClick={() =>
+                        void runMediaAction(`bind:${bindPrincipal}`, () =>
+                          updateCallerBinding(sparkId, bindPrincipal.trim(), bindDeployment, "sparkDash UI")
+                        )
+                      }
+                    >
+                      {t("media.bindingSave")}
+                    </button>
+                  </div>
+                  {media.caller_bindings.length > 0 ? (
+                    <ul className="sp-models__bindings">
+                      {media.caller_bindings.map((b) => (
+                        <li key={b.principal} className="mono">
+                          {b.principal} → {b.deployment_id}
+                        </li>
+                      ))}
+                    </ul>
+                  ) : null}
+                </div>
+              </div>
+            ) : null}
+
+            {showGuide && media?.available ? (
+              <div className="sp-models__drawer">
+                <div className="sp-models__subhead">
+                  <span className="eyebrow">{t("media.guideTitle")}</span>
+                </div>
+                <p className="sp-models__hint">{t("media.guideHint")}</p>
+                <div className="sp-models__snippet">
+                  <div className="sp-models__snippet-head">
+                    <span>DSH (~/.dsh/cordis.patch.yml)</span>
+                    <button type="button" className="btn btn--sm" onClick={() => void copyMcp("dsh", MCP_SNIPPET_DSH)}>
+                      {copiedMcp === "dsh" ? t("media.copied") : t("media.copy")}
+                    </button>
+                  </div>
+                  <pre className="mono">{MCP_SNIPPET_DSH}</pre>
+                </div>
+                <div className="sp-models__snippet">
+                  <div className="sp-models__snippet-head">
+                    <span>Claude Code (~/.claude.json)</span>
+                    <button
+                      type="button"
+                      className="btn btn--sm"
+                      onClick={() => void copyMcp("claude", MCP_SNIPPET_CLAUDE)}
+                    >
+                      {copiedMcp === "claude" ? t("media.copied") : t("media.copy")}
+                    </button>
+                  </div>
+                  <pre className="mono">{MCP_SNIPPET_CLAUDE}</pre>
+                </div>
+              </div>
+            ) : null}
+          </section>
+        ) : null}
       </div>
 
       <LlmLauncherDialog

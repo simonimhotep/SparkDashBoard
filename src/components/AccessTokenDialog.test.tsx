@@ -121,4 +121,33 @@ describe("AccessTokenPrompt", () => {
     expect(dialog()).not.toBeNull();
     expect(dialog()!.querySelector('[role="alert"]')).toBeNull();
   });
+
+  it("rejects non-ISO-8859-1 tokens inline without calling fetch or saving them", async () => {
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      const auth = (init?.headers as Record<string, string> | undefined)?.Authorization ?? "";
+      if (/[^\x00-\xff]/.test(auth)) {
+        throw new TypeError(
+          "Failed to execute 'fetch' on 'Window': Failed to read the 'headers' property from 'RequestInit': String contains non ISO-8859-1 code point."
+        );
+      }
+      if (url === "/api/auth/status") return json({ tokenRequired: true, authenticated: false });
+      return json({ error: "Authentication required" }, 401);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    render(<AccessTokenPrompt />);
+    await expect(fetchSparks()).rejects.toThrow("Authentication required");
+    await settle();
+    expect(dialog()).not.toBeNull();
+
+    const callsBefore = fetchMock.mock.calls.length;
+    typeInto(dialog()!.querySelector<HTMLInputElement>("input")!, "中文令牌");
+    act(() => button("Save").click());
+    await settle();
+
+    expect(fetchMock).toHaveBeenCalledTimes(callsBefore);
+    expect(dialog()).not.toBeNull();
+    expect(dialog()!.querySelector('[role="alert"]')?.textContent).toMatch(/ASCII/i);
+    expect(getToken()).toBe("");
+    expect(localStorage.getItem("sparkdashToken")).toBeNull();
+  });
 });

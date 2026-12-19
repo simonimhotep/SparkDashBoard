@@ -4,6 +4,7 @@ import {
   clearToken,
   fetchAuthStatus,
   getToken,
+  isValidToken,
   onAuthRequired,
   onTokenChange,
   reportAuthRequired,
@@ -105,5 +106,60 @@ describe("authToken signals and status", () => {
 
     await fetchAuthStatus();
     expect((fetchMock.mock.calls[1] as unknown[])[1]).toEqual({ headers: { Authorization: "Bearer stored" } });
+  });
+});
+
+describe("authToken validation and self-healing", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    localStorage.removeItem("sparkdashToken");
+    vi.unstubAllGlobals();
+  });
+
+  it("accepts printable ASCII tokens (including spaces) and rejects non-ASCII or control chars", () => {
+    expect(isValidToken("s3cret")).toBe(true);
+    expect(isValidToken("a b/c")).toBe(true);
+    expect(isValidToken("Abc-123_xyz.token~")).toBe(true);
+
+    expect(isValidToken("")).toBe(false);
+    expect(isValidToken("中文令牌")).toBe(false);
+    expect(isValidToken("token，test")).toBe(false);
+    expect(isValidToken("tok🔑en")).toBe(false);
+    expect(isValidToken("abc\ndef")).toBe(false);
+    expect(isValidToken("abc\rdef")).toBe(false);
+  });
+
+  it("auto-clears poisoned non-ISO-8859-1 or control-char tokens from localStorage on read", () => {
+    localStorage.setItem("sparkdashToken", "中文令牌");
+    expect(getToken()).toBe("");
+    expect(localStorage.getItem("sparkdashToken")).toBeNull();
+
+    localStorage.setItem("sparkdashToken", "tok\nline");
+    expect(getToken()).toBe("");
+    expect(localStorage.getItem("sparkdashToken")).toBeNull();
+  });
+
+  it("refuses to store invalid tokens, keeps any valid token, and does not notify listeners", () => {
+    const seen: string[] = [];
+    const off = onTokenChange((t) => seen.push(t));
+    try {
+      setToken("中文令牌");
+      expect(localStorage.getItem("sparkdashToken")).toBeNull();
+      expect(seen).toEqual([]);
+
+      setToken("valid-token");
+      seen.length = 0;
+      setToken("中文令牌");
+      expect(localStorage.getItem("sparkdashToken")).toBe("valid-token");
+      expect(getToken()).toBe("valid-token");
+      expect(seen).toEqual([]);
+    } finally {
+      off();
+    }
+  });
+
+  it("omits Authorization header when given an invalid token", () => {
+    expect(authHeaders("中文令牌")).toEqual({});
+    expect(authHeaders("a\nb")).toEqual({});
   });
 });
